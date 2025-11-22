@@ -1,0 +1,134 @@
+stages:
+  - build
+  - test
+  - security
+  - dast
+  - deploy
+
+variables:
+  DOCKER_TLS_CERTDIR: ""
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE/devsecops-api"
+  IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+
+# ---------- Build & Test ----------
+
+build:
+  stage: build
+  image: docker:27.3.1
+  services:
+    - docker:27.3.1-dind
+  script:
+    - docker build -t "$IMAGE_NAME:$IMAGE_TAG" .
+    - echo "Built image $IMAGE_NAME:$IMAGE_TAG"
+  artifacts:
+    reports:
+      dotenv: build.env
+  after_script:
+    - echo "IMAGE_NAME=$IMAGE_NAME" >> build.env
+    - echo "IMAGE_TAG=$IMAGE_TAG" >> build.env
+  only:
+    - merge_requests
+    - main
+    - develop
+
+test:
+  stage: test
+  image: python:3.13-slim
+  before_script:
+    - pip install -r app/requirements.txt
+  script:
+    - pytest -q app/tests
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ---------- SAST & SCA ----------
+
+sast_bandit:
+  stage: security
+  image: python:3.13-slim
+  before_script:
+    - pip install bandit
+  script:
+    - bandit -r app -f json -o bandit-report.json || true
+  artifacts:
+    paths:
+      - bandit-report.json
+  only:
+    - merge_requests
+    - main
+    - develop
+
+sca_safety:
+  stage: security
+  image: python:3.13-slim
+  before_script:
+    - pip install safety
+  script:
+    - safety check -r app/requirements.txt --full-report || true
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ---------- Container Scan (Trivy) ----------
+
+container_scan_trivy:
+  stage: security
+  image: aquasec/trivy:latest
+  needs: ["build"]
+  script:
+    - source build.env || true
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL "$IMAGE_NAME:$IMAGE_TAG" || true
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ---------- IaC Scan (Checkov) ----------
+
+iac_scan_checkov:
+  stage: security
+  image: bridgecrew/checkov:latest
+  script:
+    - checkov -d infra || true
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ---------- DAST (ZAP) ----------
+
+dast_zap:
+  stage: dast
+  image: owasp/zap2docker-stable
+  services:
+    - name: docker:27.3.1-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    # Start app container for testing
+    - docker run -d --name devsecops-api-test -p 8080:8080 "$IMAGE_NAME:$IMAGE_TAG" || true
+    - sleep 15
+    # Baseline scan
+    - zap-baseline.py -t http://devsecops-api-test:8080 -r zap-report.html || true
+  artifacts:
+    paths:
+      - zap-report.html
+  needs: ["build"]
+  only:
+    - main
+    - develop
+
+# ---------- Deploy (placeholder) ----------
+
+deploy_dev:
+  stage: deploy
+  script:
+    - echo "Here you would run ansible-playbook or kubectl apply"
+  when: manual
+  only:
+    - main
